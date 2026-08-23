@@ -1,0 +1,338 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "TaskFlow API",
+    "description": "Production-grade multi-tenant project management backend with asynchronous BullMQ background jobs, RBAC, full-text search, and strict tenant isolation.",
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "url": "http://localhost:4000",
+      "description": "Local Development Server"
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "Enter your 15-minute JWT Access Token"
+      },
+      "OrgHeader": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "x-org-id",
+        "description": "Target Organization UUID for tenant-scoped operations"
+      }
+    },
+    "schemas": {
+      "StandardError": {
+        "type": "object",
+        "properties": {
+          "error": { "type": "string", "example": "Resource not found" },
+          "code": { "type": "string", "example": "NOT_FOUND" },
+          "details": { "type": "object", "example": {} }
+        },
+        "required": ["error", "code", "details"]
+      },
+      "RegisterRequest": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "example": "Alice Johnson" },
+          "email": { "type": "string", "format": "email", "example": "alice@acme.com" },
+          "password": { "type": "string", "example": "Password123!" },
+          "organizationName": { "type": "string", "example": "Acme Corporation" }
+        },
+        "required": ["name", "email", "password"]
+      },
+      "LoginRequest": {
+        "type": "object",
+        "properties": {
+          "email": { "type": "string", "format": "email", "example": "alice@acme.com" },
+          "password": { "type": "string", "example": "Password123!" }
+        },
+        "required": ["email", "password"]
+      },
+      "RefreshTokenRequest": {
+        "type": "object",
+        "properties": {
+          "refreshToken": { "type": "string", "example": "a1b2c3d4e5f6..." }
+        },
+        "required": ["refreshToken"]
+      },
+      "CreateProjectRequest": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "example": "Core Platform Modernization" },
+          "description": { "type": "string", "example": "Refactoring micro-modules with TypeORM & BullMQ" }
+        },
+        "required": ["name"]
+      },
+      "CreateTaskRequest": {
+        "type": "object",
+        "properties": {
+          "projectId": { "type": "string", "format": "uuid" },
+          "title": { "type": "string", "example": "Implement BullMQ Notification Queue" },
+          "description": { "type": "string", "example": "Set up retry exponential backoff and DLQ" },
+          "status": { "type": "string", "enum": ["todo", "in_progress", "review", "done"], "default": "todo" },
+          "priority": { "type": "string", "enum": ["low", "medium", "high", "urgent"], "default": "medium" },
+          "dueDate": { "type": "string", "format": "date-time", "example": "2026-08-30T18:00:00Z" },
+          "assigneeIds": { "type": "array", "items": { "type": "string", "format": "uuid" } }
+        },
+        "required": ["projectId", "title"]
+      },
+      "AssignTaskRequest": {
+        "type": "object",
+        "properties": {
+          "userId": { "type": "string", "format": "uuid", "example": "c42337d1-e945-420a-9d24-34ef817c18c5" }
+        },
+        "required": ["userId"]
+      },
+      "BulkStatusUpdateRequest": {
+        "type": "object",
+        "properties": {
+          "taskIds": { "type": "array", "items": { "type": "string", "format": "uuid" } },
+          "status": { "type": "string", "enum": ["todo", "in_progress", "review", "done"] }
+        },
+        "required": ["taskIds", "status"]
+      }
+    }
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "summary": "Service Health Check",
+        "responses": {
+          "200": { "description": "Service is healthy" }
+        }
+      }
+    },
+    "/auth/register": {
+      "post": {
+        "summary": "Register a new user & organization",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RegisterRequest" } } }
+        },
+        "responses": {
+          "201": { "description": "User created with tokens" },
+          "400": { "description": "Validation Error", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/StandardError" } } } },
+          "409": { "description": "Email already exists" }
+        }
+      }
+    },
+    "/auth/login": {
+      "post": {
+        "summary": "Authenticate user & issue tokens",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/LoginRequest" } } }
+        },
+        "responses": {
+          "200": { "description": "Authenticated successfully" },
+          "401": { "description": "Invalid credentials" }
+        }
+      }
+    },
+    "/auth/refresh": {
+      "post": {
+        "summary": "Rotate refresh token & issue new JWT",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RefreshTokenRequest" } } }
+        },
+        "responses": {
+          "200": { "description": "Token refreshed" },
+          "401": { "description": "Invalid or revoked token" }
+        }
+      }
+    },
+    "/auth/logout": {
+      "post": {
+        "summary": "Revoke current refresh token",
+        "responses": {
+          "200": { "description": "Logged out" }
+        }
+      }
+    },
+    "/auth/logout-all": {
+      "post": {
+        "summary": "Revoke all active sessions across all devices",
+        "security": [{ "BearerAuth": [] }],
+        "responses": {
+          "200": { "description": "All sessions revoked" }
+        }
+      }
+    },
+    "/auth/me": {
+      "get": {
+        "summary": "Get authenticated user profile and organizations",
+        "security": [{ "BearerAuth": [] }],
+        "responses": {
+          "200": { "description": "Profile data" }
+        }
+      }
+    },
+    "/projects": {
+      "get": {
+        "summary": "List active projects in tenant organization",
+        "security": [{ "BearerAuth": [] }, { "OrgHeader": [] }],
+        "parameters": [
+          { "name": "page", "in": "query", "schema": { "type": "integer", "default": 1 } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 20 } },
+          { "name": "search", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Paginated projects list" },
+          "403": { "description": "Forbidden - Cross-tenant access denied" }
+        }
+      },
+      "post": {
+        "summary": "Create a new project in tenant organization",
+        "security": [{ "BearerAuth": [] }, { "OrgHeader": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateProjectRequest" } } }
+        },
+        "responses": {
+          "201": { "description": "Project created" }
+        }
+      }
+    },
+    "/projects/{id}": {
+      "get": {
+        "summary": "Get project details by ID",
+        "security": [{ "BearerAuth": [] }, { "OrgHeader": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": {
+          "200": { "description": "Project details" },
+          "404": { "description": "Project not found" }
+        }
+      },
+      "delete": {
+        "summary": "Soft-delete a project (Org Admins only)",
+        "security": [{ "BearerAuth": [] }, { "OrgHeader": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": {
+          "200": { "description": "Project deleted" },
+          "403": { "description": "Insufficient privileges" }
+        }
+      }
+    },
+    "/projects/{id}/dashboard": {
+      "get": {
+        "summary": "Get project summary and task counts grouped by status",
+        "security": [{ "BearerAuth": [] }, { "OrgHeader": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": {
+          "200": { "description": "Dashboard statistics" }
+        }
+      }
+    },
+    "/tasks": {
+      "get": {
+        "summary": "List tasks with filters & pagination",
+        "security": [{ "BearerAuth": [] }, { "OrgHeader": [] }],
+        "parameters": [
+          { "name": "projectId", "in": "query", "schema": { "type": "string", "format": "uuid" } },
+          { "name": "status", "in": "query", "schema": { "type": "string", "example": "todo,in_progress" } },
+          { "name": "priority", "in": "query", "schema": { "type": "string", "example": "high,urgent" } },
+          { "name": "assigneeId", "in": "query", "schema": { "type": "string", "format": "uuid" } },
+          { "name": "dueDateFrom", "in": "query", "schema": { "type": "string", "format": "date-time" } },
+          { "name": "dueDateTo", "in": "query", "schema": { "type": "string", "format": "date-time" } },
+          { "name": "q", "in": "query", "description": "PostgreSQL full-text search term", "schema": { "type": "string" } },
+          { "name": "page", "in": "query", "schema": { "type": "integer", "default": 1 } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 20 } },
+          { "name": "cursor", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Tasks list" }
+        }
+      },
+      "post": {
+        "summary": "Create task & enqueue notification jobs",
+        "security": [{ "BearerAuth": [] }, { "OrgHeader": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateTaskRequest" } } }
+        },
+        "responses": {
+          "201": { "description": "Task created" }
+        }
+      }
+    },
+    "/tasks/{id}": {
+      "get": {
+        "summary": "Get task by ID with assignees & comments",
+        "security": [{ "BearerAuth": [] }, { "OrgHeader": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": {
+          "200": { "description": "Task details" },
+          "404": { "description": "Task not found" }
+        }
+      },
+      "delete": {
+        "summary": "Soft-delete a task",
+        "security": [{ "BearerAuth": [] }, { "OrgHeader": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": {
+          "200": { "description": "Task deleted" }
+        }
+      }
+    },
+    "/tasks/{id}/assign": {
+      "post": {
+        "summary": "Assign user to task (enqueues BullMQ email job)",
+        "security": [{ "BearerAuth": [] }, { "OrgHeader": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AssignTaskRequest" } } }
+        },
+        "responses": {
+          "200": { "description": "User assigned and job enqueued" },
+          "400": { "description": "User does not belong to same organization" }
+        }
+      }
+    },
+    "/tasks/{id}/unassign": {
+      "post": {
+        "summary": "Unassign user from task",
+        "security": [{ "BearerAuth": [] }, { "OrgHeader": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AssignTaskRequest" } } }
+        },
+        "responses": {
+          "200": { "description": "User unassigned" }
+        }
+      }
+    },
+    "/tasks/bulk-status": {
+      "patch": {
+        "summary": "Bulk update status for multiple tasks",
+        "security": [{ "BearerAuth": [] }, { "OrgHeader": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BulkStatusUpdateRequest" } } }
+        },
+        "responses": {
+          "200": { "description": "Tasks updated" }
+        }
+      }
+    },
+    "/jobs/{id}": {
+      "get": {
+        "summary": "Get status of asynchronous background job",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Job status (pending, active, completed, failed)" },
+          "404": { "description": "Job not found" }
+        }
+      }
+    }
+  }
+}
